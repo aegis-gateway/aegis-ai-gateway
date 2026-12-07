@@ -9,6 +9,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **A deny rule that hits a builtin error now refuses the request instead of allowing it.** OPA treats a builtin error (an invalid regex, `to_number` on a non-number) as undefined by default, so such a deny rule silently did not fire and, under `default allow := true`, the request was allowed. The query now compiles with `StrictBuiltinErrors`, so the error ends evaluation and the request gets the fail-closed 451. A bundle that relied on a builtin error being swallowed will now refuse where it allowed. (`internal/filter/policy/opa.go`, `TestStrictBuiltinErrors_BrokenDenyRuleFailsClosed`)
+- **Policy hot reload covers `bundle_path` outside the config directory, and file removals.** The watcher covered only the config directory and the directories directly inside it, and only writes and creates, so a bundle mounted elsewhere through `OPA_BUNDLE_PATH` (as `demos/05-custom-policies` does) never reloaded, and a deleted rule stayed in force. (`internal/config/loader.go`, `TestWatch_PolicyBundleOutsideConfigDirReloads`, `TestWatch_RemovingRegoFileReloads`)
+- **The startup log no longer says the policy filter is disabled when the bundle fails to load.** The filter stays enabled and refuses every request with `no policies loaded` until a bundle compiles; the log now says that, at `ERROR`.
+
+### Changed
+- `Policy evaluation failed: <error>` is now `Policy evaluation failed: policy_evaluation_error` in the response and in `audit_events.reason`. The OPA error text goes to the process log only, because a strict builtin error can quote the value it failed on, which can be message content. (`TestEvaluationError_DoesNotQuoteRequestContent`)
+
 ### Changed
 - **anthropic-beta policy for `/v1/messages`.** The exact six-flag allowlist refused interactive Claude Code on every turn, because its flag set varies by release, mode, command and install. Each flag is now decided in order: malformed is refused; `denied_betas` (prefix patterns; defaults `files-api-*`, `mcp-client-*`, `code-execution-*`, `web-search-*`, `web-fetch-*`, `skills-*`) is refused; `allowed_betas` (now twelve observed flags) is forwarded; anything else follows the new `unlisted_betas`, default `forward`, which forwards it, logs it and counts it in `aegis_anthropic_beta_unlisted_total`. Every refusal is sealed as `feature_denied`. Set `unlisted_betas: refuse` to restore strict behaviour. (`internal/gateway/beta_policy.go`)
 

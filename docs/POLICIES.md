@@ -113,16 +113,21 @@ filter:
 
 At startup the gateway calls `Evaluator.Load()`, which reads all `*.rego` files under `bundle_path`, compiles them into a single `PreparedEvalQuery`, and atomically swaps in the new query.
 
-**Hot-reload is automatic — do not signal the process.** `config.Loader.Watch()`
-watches the config directory and its subdirectories with fsnotify, so writing or
-replacing a `.rego` file under `bundle_path` triggers a recompile on its own,
-usually within a second.
+**Hot-reload is automatic. Do not signal the process.** `config.Loader.Watch()`
+watches the config directory, the directories directly inside it, and `bundle_path`
+itself wherever it points, so a bundle mounted outside `configs/` through
+`OPA_BUNDLE_PATH` reloads too. Writing, replacing, renaming or deleting a `.rego` file
+there triggers a recompile on its own, usually within a second
+(`TestWatch_PolicyBundleOutsideConfigDirReloads`, `TestWatch_RemovingRegoFileReloads`).
+A directory created inside the bundle after startup is not watched.
 
 > Do **not** send `SIGHUP`. `cmd/gateway/main.go` registers handlers for `SIGINT`
 > and `SIGTERM` only, so an unhandled `SIGHUP` keeps its default disposition and
 > **terminates the gateway**. There is no reload endpoint either.
 
-If compilation fails (syntax error, conflict), the **previous compiled query is kept** so existing traffic continues to be evaluated. The failed reload is recorded in metrics (`RecordPolicyReload(false)`) and logged at `ERROR` level.
+If compilation fails (syntax error, conflict), the **previous compiled query is kept** so existing traffic continues to be evaluated. If no bundle has ever compiled (the directory is missing, empty, or broken at startup), every request is refused with `no policies loaded` until one does, and the startup log says so.
+
+**Builtin errors are strict.** The query is compiled with OPA's `StrictBuiltinErrors`, so a rule that hits a builtin error (an invalid regex, `to_number` on a non-number) ends evaluation and the request is refused with `Policy evaluation failed: policy_evaluation_error`. OPA's default would treat the rule as undefined, and a deny rule that silently does not fire is a refusal that silently does not happen (`TestStrictBuiltinErrors_BrokenDenyRuleFailsClosed`). The failed reload is recorded in metrics (`RecordPolicyReload(false)`) and logged at `ERROR` level.
 
 ---
 

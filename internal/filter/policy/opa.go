@@ -171,20 +171,7 @@ func (e *Evaluator) Load() error {
 
 	// Compile into a new PreparedEvalQuery first — if this fails,
 	// e.prepared is never touched (atomic swap).
-	r := rego.New(
-		rego.Query("[data.aegis.policy.allow, data.aegis.policy.reason]"),
-		func() func(*rego.Rego) {
-			mods := make([]func(*rego.Rego), 0, len(modules))
-			for name, src := range modules {
-				mods = append(mods, rego.Module(name, src))
-			}
-			return func(r *rego.Rego) {
-				for _, m := range mods {
-					m(r)
-				}
-			}
-		}(),
-	)
+	r := newQuery(modules)
 
 	prepared, err := r.PrepareForEval(context.Background())
 	if err != nil {
@@ -210,22 +197,33 @@ func (e *Evaluator) recordReload(success bool) {
 	}
 }
 
+// EvaluationErrorReason is the fixed reason sealed and returned when the Rego
+// query errors at evaluation time. The error text itself goes to the process
+// log only: under StrictBuiltinErrors a builtin error can quote the value it
+// failed on, and that value can be message content.
+const EvaluationErrorReason = "policy_evaluation_error"
+
+// newQuery builds the one Rego query both load paths compile.
+//
+// StrictBuiltinErrors is what makes a broken rule fail closed. Without it OPA
+// treats a builtin error (an invalid regex, to_number on a non-number) as
+// undefined, so a deny rule that hits one silently does not fire, and under
+// the shipped `default allow := true` the request is allowed. With it the
+// error ends evaluation, Evaluate returns it, and ScanRequest refuses.
+func newQuery(modules map[string]string) *rego.Rego {
+	opts := []func(*rego.Rego){
+		rego.Query("[data.aegis.policy.allow, data.aegis.policy.reason]"),
+		rego.StrictBuiltinErrors(true),
+	}
+	for name, src := range modules {
+		opts = append(opts, rego.Module(name, src))
+	}
+	return rego.New(opts...)
+}
+
 // LoadFromModules compiles policies from provided module sources (useful for testing).
 func (e *Evaluator) LoadFromModules(modules map[string]string) error {
-	r := rego.New(
-		rego.Query("[data.aegis.policy.allow, data.aegis.policy.reason]"),
-		func() func(*rego.Rego) {
-			mods := make([]func(*rego.Rego), 0, len(modules))
-			for name, src := range modules {
-				mods = append(mods, rego.Module(name, src))
-			}
-			return func(r *rego.Rego) {
-				for _, m := range mods {
-					m(r)
-				}
-			}
-		}(),
-	)
+	r := newQuery(modules)
 
 	prepared, err := r.PrepareForEval(context.Background())
 	if err != nil {
@@ -340,12 +338,15 @@ func (e *Evaluator) ScanRequest(ctx context.Context, req *types.AegisRequest) fi
 
 	allowed, reason, err := e.Evaluate(ctx, input)
 	if err != nil {
+		// The full error stays in the process log. The sealed reason and
+		// the client response carry a fixed identifier, because the error
+		// text can quote request content (see EvaluationErrorReason).
 		slog.Error("policy evaluation failed", "error", err)
 		// Fail closed
 		return filter.Result{
 			Action:     filter.ActionBlock,
 			FilterName: "policy",
-			Message:    "Policy evaluation failed: " + err.Error(),
+			Message:    "Policy evaluation failed: " + EvaluationErrorReason,
 		}
 	}
 

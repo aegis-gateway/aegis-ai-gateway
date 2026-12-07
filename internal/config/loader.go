@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sync"
 
@@ -69,6 +70,12 @@ type Loader struct {
 	providers *ProvidersConfig
 	watchers  []func()
 	logger    *slog.Logger
+
+	// fsw and watched are set by Watch. watched holds the cleaned paths
+	// already added to fsw, so the policy bundle directory is added once
+	// even when it sits under the config directory.
+	fsw     *fsnotify.Watcher
+	watched map[string]bool
 }
 
 func NewLoader(configDir string, logger *slog.Logger) *Loader {
@@ -140,12 +147,25 @@ func (l *Loader) OnReload(fn func()) {
 }
 
 // Watch starts watching the config directory for changes and reloads on modification.
+//
+// Three kinds of directory are watched: the config directory, each directory
+// directly inside it, and filter.policy.bundle_path wherever it points. The
+// bundle path is watched in its own right because OPA_BUNDLE_PATH can put it
+// outside the config directory (demos/05-custom-policies mounts it at
+// /etc/aegis/custom-policies), and a .rego change there would otherwise never
+// reach the policy evaluator.
+//
+// Removals and renames reload too. Deleting a .rego file has to recompile the
+// bundle without it; reacting only to writes and creates left a deleted rule
+// in force until some unrelated file changed.
 func (l *Loader) Watch() error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return fmt.Errorf("create fsnotify watcher: %w", err)
 	}
-	if err := watcher.Add(l.configDir); err != nil {
+	l.fsw = watcher
+	l.watched = make(map[string]bool)
+	if err := l.addWatch(l.configDir); err != nil {
 		_ = watcher.Close()
 		return fmt.Errorf("watch config dir %s: %w", l.configDir, err)
 	}
@@ -154,12 +174,13 @@ func (l *Loader) Watch() error {
 	entries, _ := os.ReadDir(l.configDir)
 	for _, entry := range entries {
 		if entry.IsDir() {
-			subdir := l.configDir + "/" + entry.Name()
-			if err := watcher.Add(subdir); err != nil {
+			subdir := filepath.Join(l.configDir, entry.Name())
+			if err := l.addWatch(subdir); err != nil {
 				l.logger.Warn("failed to watch config subdirectory", "path", subdir, "error", err)
 			}
 		}
 	}
+	l.watchPolicyBundle()
 
 	go func() {
 		defer func() { _ = watcher.Close() }()
@@ -169,12 +190,15 @@ func (l *Loader) Watch() error {
 				if !ok {
 					return
 				}
-				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
-					l.logger.Info("config file changed, reloading", "file", event.Name)
+				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) ||
+					event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+					l.logger.Info("config file changed, reloading", "file", event.Name, "op", event.Op.String())
 					if err := l.Load(); err != nil {
 						l.logger.Error("failed to reload config", "error", err)
 						continue
 					}
+					// bundle_path can change on reload; watch the new one.
+					l.watchPolicyBundle()
 					for _, fn := range l.watchers {
 						fn()
 					}
@@ -189,4 +213,34 @@ func (l *Loader) Watch() error {
 	}()
 
 	return nil
+}
+
+// addWatch adds dir to the watcher unless it is already there. Only the
+// goroutine that owns the watcher, or Watch before that goroutine starts,
+// calls it.
+func (l *Loader) addWatch(dir string) error {
+	clean := filepath.Clean(dir)
+	if l.watched[clean] {
+		return nil
+	}
+	if err := l.fsw.Add(clean); err != nil {
+		return err
+	}
+	l.watched[clean] = true
+	return nil
+}
+
+// watchPolicyBundle adds the configured policy bundle directory to the
+// watcher. A bundle path that does not exist is logged, not fatal: the policy
+// evaluator already refuses every request until a bundle loads.
+func (l *Loader) watchPolicyBundle() {
+	cfg := l.Config()
+	if cfg == nil || cfg.Filter.Policy.BundlePath == "" {
+		return
+	}
+	path := cfg.Filter.Policy.BundlePath
+	if err := l.addWatch(path); err != nil {
+		l.logger.Warn("failed to watch policy bundle directory; .rego changes there will not reload until restart",
+			"path", path, "error", err)
+	}
 }
