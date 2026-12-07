@@ -11,8 +11,8 @@ effect **only if the YAML author wrote a placeholder for it**. A key with a lite
 value — `database.name`, `telemetry.log_level`, `telemetry.metrics_port` — cannot be
 changed from the environment; edit the YAML instead.
 
-Hot-reload is driven by fsnotify on the config directory and its subdirectories, not
-by a signal. See the warning in [POLICIES.md](POLICIES.md) before sending `SIGHUP`.
+Hot-reload is driven by fsnotify on the config directory, its direct subdirectories and
+`filter.policy.bundle_path`, not by a signal. See the warning in [POLICIES.md](POLICIES.md) before sending `SIGHUP`.
 
 ---
 

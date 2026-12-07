@@ -216,7 +216,7 @@ Runs **after** routing, because it needs the resolved provider. OPA `v1.13.2`, R
 | Literal string | Trigger | Operator action |
 |---|---|---|
 | `Request denied by policy: <reason>` | A `deny` rule fired in the bundle | `<reason>` is the deny **message**, or several joined with `; `. See below. |
-| `Policy evaluation failed: <error>` | The Rego query errored at evaluation time | **Fail-closed refusal.** Check the bundle. A failed *compile* leaves the last known-good query in place; this is an evaluation fault, which does not. |
+| `Policy evaluation failed: policy_evaluation_error` | The Rego query errored at evaluation time, including a builtin error inside a rule (an invalid regex, `to_number` on a non-number), which is strict since this change | **Fail-closed refusal.** The full OPA error is in the gateway's process log (`policy evaluation failed`), not in the response or the sealed reason, because it can quote the value it failed on. Check the bundle. A failed *compile* leaves the last known-good query in place; this is an evaluation fault, which does not. |
 
 ### Deny reasons in the shipped bundle
 

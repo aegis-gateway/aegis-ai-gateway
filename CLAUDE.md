@@ -104,8 +104,9 @@ must be classified in its scan coverage test.
 ### Config and hot-reload
 
 `internal/config.Loader` reads `configs/{gateway,models,providers}.yaml`, expanding
-`${VAR}` and `${VAR:default}` before YAML parsing, and watches the directory (plus
-subdirectories, so `.rego` edits count) with fsnotify. Reload callbacks registered via
+`${VAR}` and `${VAR:default}` before YAML parsing, and watches the directory (plus its
+direct subdirectories and `filter.policy.bundle_path`, so `.rego` edits count wherever
+the bundle is mounted) with fsnotify. Writes, creates, removes and renames all reload. Reload callbacks registered via
 `OnReload` rebuild the provider registry and recompile policies.
 
 Because of this, components hold **accessor funcs** (`func() *config.Config`,

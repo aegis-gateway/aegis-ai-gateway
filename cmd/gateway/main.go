@@ -241,7 +241,12 @@ func main() {
 	policyEvaluator.SetMetrics(metrics)
 	if cfg.Filter.Policy.Enabled {
 		if err := policyEvaluator.Load(); err != nil {
-			logger.Warn("failed to load OPA policies (policy filter disabled)", "error", err)
+			// The filter is still enabled: with no compiled bundle the
+			// evaluator refuses every request ("no policies loaded") until a
+			// valid bundle loads. Saying "disabled" here sent operators
+			// looking for traffic that was being refused.
+			logger.Error("failed to load OPA policies; every request will be refused until a valid bundle loads",
+				"error", err, "path", cfg.Filter.Policy.BundlePath)
 		}
 	}
 	loader.OnReload(func() {
