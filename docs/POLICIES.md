@@ -119,7 +119,12 @@ itself wherever it points, so a bundle mounted outside `configs/` through
 `OPA_BUNDLE_PATH` reloads too. Writing, replacing, renaming or deleting a `.rego` file
 there triggers a recompile on its own, usually within a second
 (`TestWatch_PolicyBundleOutsideConfigDirReloads`, `TestWatch_RemovingRegoFileReloads`).
-A directory created inside the bundle after startup is not watched.
+Deleting and recreating the bundle directory itself, as a deploy that swaps the whole
+directory does, is noticed through a watch on its parent and the new directory is watched
+from then on (`TestWatch_RecreatedBundleDirIsWatchedAgain`). Between the delete and the
+first `.rego` file arriving the bundle is empty, so requests are refused with
+`no policies loaded` for that moment. A directory created inside the bundle after startup
+is not watched.
 
 > Do **not** send `SIGHUP`. `cmd/gateway/main.go` registers handlers for `SIGINT`
 > and `SIGTERM` only, so an unhandled `SIGHUP` keeps its default disposition and

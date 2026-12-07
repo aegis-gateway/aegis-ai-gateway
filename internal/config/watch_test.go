@@ -26,16 +26,24 @@ import (
 // OUTSIDE it, the layout demos/05-custom-policies uses, starts Watch, and
 // returns a channel that receives once per reload.
 func newWatchedLoader(t *testing.T) (bundle string, reloads chan struct{}) {
+	bundle, reloads, _ = newWatchedLoaderWith(t)
+	return bundle, reloads
+}
+
+func newWatchedLoaderWith(t *testing.T) (bundle string, reloads chan struct{}, loader *Loader) {
 	t.Helper()
 	dir := t.TempDir()
-	bundle = t.TempDir()
+	bundle = filepath.Join(t.TempDir(), "policies")
+	if err := os.Mkdir(bundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeTestFile(t, dir, "gateway.yaml", "filter:\n  policy:\n    enabled: true\n    bundle_path: \""+bundle+"\"\n")
 	writeTestFile(t, dir, "models.yaml", "models: {}\n")
 	writeTestFile(t, dir, "providers.yaml", "providers: {}\n")
 	writeTestFile(t, dir, "pricing.yaml", "verified_at: \"2026-08-21\"\nproviders: {}\n")
 	writeTestFile(t, bundle, "base.rego", "package aegis.policy\n")
 
-	loader := NewLoader(dir, slog.Default())
+	loader = NewLoader(dir, slog.Default())
 	if err := loader.Load(); err != nil {
 		t.Fatalf("Load() failed: %v", err)
 	}
@@ -44,7 +52,7 @@ func newWatchedLoader(t *testing.T) (bundle string, reloads chan struct{}) {
 	if err := loader.Watch(); err != nil {
 		t.Fatalf("Watch() failed: %v", err)
 	}
-	return bundle, reloads
+	return bundle, reloads, loader
 }
 
 func waitReload(t *testing.T, reloads chan struct{}, what string) {
@@ -94,4 +102,55 @@ func TestWatch_RenamingRegoFileReloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitReload(t, reloads, "renaming a .rego file out of the bundle directory")
+}
+
+func isWatched(l *Loader, dir string) bool {
+	for _, w := range l.fsw.WatchList() {
+		if filepath.Clean(w) == filepath.Clean(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// A deploy that deletes the bundle directory and creates a new one under the
+// same name must leave the new directory watched. The kernel drops a deleted
+// directory's watch; before this, the loader still counted the path as
+// watched and never added the new directory, so later .rego edits did not
+// reload until restart.
+func TestWatch_RecreatedBundleDirIsWatchedAgain(t *testing.T) {
+	bundle, reloads, loader := newWatchedLoaderWith(t)
+	drain(reloads)
+
+	if err := os.RemoveAll(bundle); err != nil {
+		t.Fatal(err)
+	}
+	waitReload(t, reloads, "deleting the bundle directory")
+	if err := os.Mkdir(bundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !isWatched(loader, bundle) {
+		if time.Now().After(deadline) {
+			t.Fatal("recreated bundle directory was not watched again")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	drain(reloads)
+
+	writeTestFile(t, bundle, "deny.rego", "package aegis.policy\n")
+	waitReload(t, reloads, "writing a .rego file in the recreated bundle directory")
+}
+
+// Watching the bundle's parent must not turn every change next to the bundle
+// into a reload.
+func TestWatch_UnrelatedFileBesideBundleDoesNotReload(t *testing.T) {
+	bundle, reloads := newWatchedLoader(t)
+	drain(reloads)
+	writeTestFile(t, filepath.Dir(bundle), "unrelated.txt", "x")
+	select {
+	case <-reloads:
+		t.Fatal("a file beside the bundle directory triggered a reload")
+	case <-time.After(500 * time.Millisecond):
+	}
 }

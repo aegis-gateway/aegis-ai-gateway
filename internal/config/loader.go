@@ -71,11 +71,14 @@ type Loader struct {
 	watchers  []func()
 	logger    *slog.Logger
 
-	// fsw and watched are set by Watch. watched holds the cleaned paths
-	// already added to fsw, so the policy bundle directory is added once
-	// even when it sits under the config directory.
-	fsw     *fsnotify.Watcher
-	watched map[string]bool
+	// fsw is set by Watch. direct holds the directories watched for their own
+	// contents. bundleParent is the parent of a policy bundle directory that
+	// is watched only so the bundle directory being recreated is noticed;
+	// events there about anything other than the bundle are ignored. Both
+	// are touched only by Watch and the goroutine it starts.
+	fsw          *fsnotify.Watcher
+	direct       map[string]bool
+	bundleParent string
 }
 
 func NewLoader(configDir string, logger *slog.Logger) *Loader {
@@ -164,7 +167,7 @@ func (l *Loader) Watch() error {
 		return fmt.Errorf("create fsnotify watcher: %w", err)
 	}
 	l.fsw = watcher
-	l.watched = make(map[string]bool)
+	l.direct = make(map[string]bool)
 	if err := l.addWatch(l.configDir); err != nil {
 		_ = watcher.Close()
 		return fmt.Errorf("watch config dir %s: %w", l.configDir, err)
@@ -189,6 +192,9 @@ func (l *Loader) Watch() error {
 			case event, ok := <-watcher.Events:
 				if !ok {
 					return
+				}
+				if l.ignoreEvent(event.Name) {
+					continue
 				}
 				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) ||
 					event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
@@ -215,32 +221,68 @@ func (l *Loader) Watch() error {
 	return nil
 }
 
-// addWatch adds dir to the watcher unless it is already there. Only the
-// goroutine that owns the watcher, or Watch before that goroutine starts,
-// calls it.
+// addWatch adds dir to the watcher for its own contents.
+//
+// It asks the watcher, not a cache, whether dir is already watched. When a
+// watched directory is deleted the kernel drops its watch and fsnotify drops
+// it from WatchList, so a directory deleted and recreated under the same name
+// is added again on the next reload instead of being taken as still watched.
 func (l *Loader) addWatch(dir string) error {
 	clean := filepath.Clean(dir)
-	if l.watched[clean] {
-		return nil
+	l.direct[clean] = true
+	return l.ensureWatched(clean)
+}
+
+func (l *Loader) ensureWatched(clean string) error {
+	for _, w := range l.fsw.WatchList() {
+		if filepath.Clean(w) == clean {
+			return nil
+		}
 	}
-	if err := l.fsw.Add(clean); err != nil {
-		return err
+	return l.fsw.Add(clean)
+}
+
+// ignoreEvent reports whether an event comes from the bundle's parent
+// directory and is about something other than the bundle directory itself.
+func (l *Loader) ignoreEvent(name string) bool {
+	if l.bundleParent == "" {
+		return false
 	}
-	l.watched[clean] = true
-	return nil
+	clean := filepath.Clean(name)
+	parent := filepath.Dir(clean)
+	if parent != l.bundleParent || l.direct[parent] {
+		return false
+	}
+	bundle := ""
+	if cfg := l.Config(); cfg != nil {
+		bundle = filepath.Clean(cfg.Filter.Policy.BundlePath)
+	}
+	return clean != bundle
 }
 
 // watchPolicyBundle adds the configured policy bundle directory to the
-// watcher. A bundle path that does not exist is logged, not fatal: the policy
-// evaluator already refuses every request until a bundle loads.
+// watcher, and its parent directory so that the bundle directory being
+// deleted and recreated (a deploy that replaces the directory rather than
+// the files in it) triggers a reload, which watches the new directory. A
+// bundle path that does not exist is logged, not fatal: the policy evaluator
+// already refuses every request until a bundle loads.
 func (l *Loader) watchPolicyBundle() {
 	cfg := l.Config()
 	if cfg == nil || cfg.Filter.Policy.BundlePath == "" {
 		return
 	}
-	path := cfg.Filter.Policy.BundlePath
+	path := filepath.Clean(cfg.Filter.Policy.BundlePath)
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := l.ensureWatched(parent); err != nil {
+			l.logger.Warn("failed to watch policy bundle parent directory; a recreated bundle directory will not reload until restart",
+				"path", parent, "error", err)
+		} else {
+			l.bundleParent = parent
+		}
+	}
 	if err := l.addWatch(path); err != nil {
-		l.logger.Warn("failed to watch policy bundle directory; .rego changes there will not reload until restart",
+		l.logger.Warn("failed to watch policy bundle directory; .rego changes there will not reload until it is recreated or the gateway restarts",
 			"path", path, "error", err)
 	}
 }
